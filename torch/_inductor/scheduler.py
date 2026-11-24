@@ -6383,6 +6383,7 @@ class Scheduler:
 
         self.merge_loops()
         self.finalize_multi_template_buffers()
+        self.warn_unfused_forced_epilogues()
         if (
             config.max_autotune_gemm or config.max_autotune
         ) and use_pipelined_autotuning():
@@ -7552,6 +7553,28 @@ class Scheduler:
 
         return False
 
+    def warn_unfused_forced_epilogues(self) -> None:
+        """Warn when a template that requested epilogue fusion has unfused consumers."""
+        for node in self.nodes:
+            template = node.get_template_node() if node.is_template() else None
+            if template is None or not template.force_epilogue_fusion:
+                continue
+            fused_names = node.get_operation_names()
+            unfused = OrderedSet(
+                user.get_name()
+                for user in self.name_to_buf[template.get_name()].users
+                if not user.is_weak
+                and not isinstance(user.node, OutputNode)
+                and user.get_name() not in fused_names
+            )
+            if unfused:
+                log.warning(
+                    "Could not fuse the epilogue into GEMM template %s; %s run as "
+                    "separate kernels",
+                    template.get_name(),
+                    ", ".join(unfused),
+                )
+
     def finalize_multi_template_buffers(self) -> None:
         """
         Finalize a backing choice for MultiTemplateBuffers which did not already have a
@@ -7979,6 +8002,12 @@ class Scheduler:
             required_producer_inputs = _required_producer_inputs(
                 multi_node, node_list_fused
             )
+            force_fusion = consumer_fusion and multi_node.force_epilogue_fusion
+            max_fused_choices = (
+                config.max_template_fusion_benchmarked_choices
+                if multi_node.max_template_fusion_benchmarked_choices is None
+                else multi_node.max_template_fusion_benchmarked_choices
+            )
 
             def choice_supports_fusion(choice: ir.ChoiceCaller) -> bool:
                 return _choice_supports_fusion(
@@ -8082,8 +8111,7 @@ class Scheduler:
             get_choice_timings_async = (
                 use_pipelined_autotuning()
                 and not benchmark_template_fusion
-                and num_fusible_callers
-                <= config.max_template_fusion_benchmarked_choices
+                and num_fusible_callers <= max_fused_choices
             )
 
             ms1, ms2 = float("inf"), float("inf")
@@ -8173,10 +8201,14 @@ class Scheduler:
                 if is_triton and not choice_supports_fusion(choice):
                     continue
 
-                if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                if (
+                    benchmark_template_fusion
+                    and not force_fusion
+                    and unfused_time >= ms1 + ms2
+                ):
                     break
 
-                if template_choices >= config.max_template_fusion_benchmarked_choices:
+                if template_choices >= max_fused_choices:
                     break
 
                 try:
@@ -8275,12 +8307,18 @@ class Scheduler:
                                 device,
                             )
                             new_timings[choice] = ms_fused
-                            if ms_fused < min_ms_fused:
+                            # Kernels that spill registers benchmark as inf;
+                            # forced fusion still needs one of them when every
+                            # compiled choice spills.
+                            if ms_fused < min_ms_fused or (
+                                force_fusion and ms_fused_choice is None
+                            ):
                                 min_ms_fused = ms_fused
                                 ms_fused_choice = choice
                     else:
                         fusible_choice = (
-                            min_choice == choice
+                            force_fusion
+                            or min_choice == choice
                             or ms2 + ms1 > choice_timings[choice] + ms2_fused
                         )
 
@@ -8303,7 +8341,7 @@ class Scheduler:
                             fused_n_regs = compiled_kernel.n_regs
                             # pyrefly: ignore [missing-attribute]
                             fused_n_spills = compiled_kernel.n_spills
-                            should_fuse_epilogue = _fuse_epilogue(
+                            should_fuse_epilogue = force_fusion or _fuse_epilogue(
                                 ms1,
                                 ms2,
                                 choice.n_regs,
@@ -8320,7 +8358,9 @@ class Scheduler:
                     log_fusion(min_ms_fused, ms1, ms2)
 
                 if (
-                    not benchmark_template_fusion or min_ms_fused < (ms1 + ms2)
+                    not benchmark_template_fusion
+                    or force_fusion
+                    or min_ms_fused < (ms1 + ms2)
                 ) and ms_fused_choice is not None:
                     is_nvgemm = isinstance(ms_fused_choice, NVUniversalGemmCaller)
                     if is_nvgemm:
